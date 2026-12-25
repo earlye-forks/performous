@@ -77,11 +77,11 @@ void NoteGraph::draw(Window& window, double time, Database const& database, Posi
 
 	// Automatically zooming notelines
 	{
-		const auto dimensions = m_scaler->calculate(m_vocal, m_songit, time);
+		const auto range = m_scaler->calculate(m_vocal, m_songit, time);
 
-		if (dimensions.min2 <= dimensions.max2) {
-			m_nlTop.setRange(dimensions.max2, dimensions.max1);
-			m_nlBottom.setRange(dimensions.min1, dimensions.min2);
+		if (range.min2 <= range.max2) {
+			m_nlTop.setRange(range.max2, range.max1);
+			m_nlBottom.setRange(range.min1, range.min2);
 		}
 	}
 	switch(position) {
@@ -121,7 +121,7 @@ void NoteGraph::draw(Window& window, double time, Database const& database, Posi
 	// Draw a star for well sung notes
 	for (auto it = m_songit; it != m_vocal.notes.end() && it->begin < m_time - (baseLine - 0.5f) / pixUnit; ++it) {
 		float player_star_offset = 0;
-		for (std::vector<Color>::const_iterator it_col = it->stars.begin(); it_col != it->stars.end(); ++it_col) {
+		for (auto it_col = it->stars.begin(), stars_end = it->stars.end(); it_col != stars_end; ++it_col) {
 			float x = static_cast<float>(m_baseX + it->begin * pixUnit + m_noteUnit); // left x coordinate: begin minus border (side borders -noteUnit wide)
 			float w = static_cast<float>((it->end - it->begin) * pixUnit - m_noteUnit * 2.0f); // width: including borders on both sides
 			float hh = -m_noteUnit;
@@ -133,7 +133,7 @@ void NoteGraph::draw(Window& window, double time, Database const& database, Posi
 			using namespace glmath;
 			Transform trans(window, translate(vec3(centerx, centery, 0.0f)) * rotate(rot, vec3(0.0f, 0.0f, 1.0f)));
 			{
-				ColorTrans c(window, Color(it_col->r, it_col->g, it_col->b, it_col->a));
+				ColorTrans starColor(window, Color(it_col->r, it_col->g, it_col->b, it_col->a));
 				m_star_hl.draw(window, Dimensions().stretch(zoom*1.2f, zoom*1.2f).center().middle(), TexCoords());
 			}
 			m_star.draw(window, Dimensions().stretch(zoom, zoom).center().middle(), TexCoords());
@@ -169,8 +169,8 @@ void NoteGraph::drawNotes(Window& window) {
 				float xoffset = static_cast<float>(0.1 * m_time / m_notebarfs.dimensions.ar());
 				m_notebarfs.draw(window, dim, TexCoords(xoffset, 0.0f, xoffset + dim.ar() / m_notebarfs.dimensions.ar(), 1.0f));
 				if (alpha > 0.0f) {
-					float xoffset = static_cast<float>(rand() / double(RAND_MAX));
-					m_notebarfs_hl.draw(window, dim, TexCoords(xoffset, 0.0f, xoffset + dim.ar() / m_notebarfs_hl.dimensions.ar(), 1.0f));
+					float hlOffset = static_cast<float>(rand() / double(RAND_MAX));
+					m_notebarfs_hl.draw(window, dim, TexCoords(hlOffset, 0.0f, hlOffset + dim.ar() / m_notebarfs_hl.dimensions.ar(), 1.0f));
 				}
 			}
 			continue;
@@ -218,14 +218,14 @@ void NoteGraph::drawWaves(Window& window, Database const& database) {
 	if (m_vocal.notes.empty()) return; // Cannot draw without notes
 	UseTexture tblock(window, m_wave);
 	auto sortedPlayers = std::list<std::reference_wrapper<const Player>>(database.cur.begin(), database.cur.end());
-	sortedPlayers.sort([](const Player& playerOne, const Player& playerTwo) {return playerOne.m_score < playerTwo.m_score; });
+	sortedPlayers.sort([](const Player& playerOne, const Player& playerTwo) {return playerOne.m_engine.score() < playerTwo.m_engine.score(); });
 	for (const Player& player: sortedPlayers) {
-		if (player.m_vocal.name != m_vocal.name)
+		if (player.m_engine.vocal().name != m_vocal.name)
 			continue;
 		float const texOffset = static_cast<float>(2.0 * m_time); // Offset for animating the wave texture
-		Player::pitch_t const& pitch = player.m_pitch;
+		VocalEngine::Pitch const& pitch = player.m_engine.pitch();
 		size_t const beginIdx = static_cast<size_t>(std::max(0.0, m_time - 0.5 / pixUnit) / Engine::TIMESTEP); // At which pitch idx to start displaying the wave
-		size_t const endIdx = player.m_pos;
+		size_t const endIdx = player.m_engine.pos();
 		size_t idx = beginIdx;
 		// Go back until silence (NaN freq) to allow proper wave phase to be calculated
 		if (beginIdx < endIdx) while (idx > 0 && pitch[idx].first == pitch[idx].first) --idx;

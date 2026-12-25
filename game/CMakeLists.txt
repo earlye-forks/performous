@@ -1,8 +1,7 @@
-cmake_minimum_required(VERSION 3.15)
-
 file(GLOB SOURCE_FILES
 	"*.cc"
 	"graphic/*.cc"
+	"libda/*.cc"
 	"songorder/*.cc"
 	"utils/*.cc"
 )
@@ -13,6 +12,9 @@ file(GLOB HEADER_FILES
 	"utils/*.hh"
 	"libda/*.hpp"
 )
+# Added further down only with QR code support (ENABLE_QRCODE)
+list(REMOVE_ITEM SOURCE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/qrcode.cc")
+list(REMOVE_ITEM HEADER_FILES "${CMAKE_CURRENT_SOURCE_DIR}/qrcode.hh")
 
 if(WIN32)
 	# We want to support all these version numbers:
@@ -20,17 +22,15 @@ if(WIN32)
 	# We use the 2-3 digits of the version as MAJOR.MINOR.PATCH
 	# and the git patch number as TWEAK
 	set(SUBSYSTEM_WIN32 WIN32)
-	if (DEFINED CMAKE_SOURCE_DIR)
-		if(DEFINED ENV{ORIGINAL_TEMP})
-			set (TMP_LOCATION $ENV{ORIGINAL_TEMP})
-		elseif(DEFINED ENV{TEMP})
-			set (TMP_LOCATION $ENV{TEMP})
-		else()
-			message(WARNING "Temp folder not found. CPack won't be able to create a proper installer.")
-		endif()
-		file(WRITE "${TMP_LOCATION}/source.txt" "${CMAKE_SOURCE_DIR}")
-		file(WRITE "${TMP_LOCATION}/mingwroot.txt" "${CPACK_MINGW_SYSTEM_PREFIX}")
+	if(DEFINED ENV{ORIGINAL_TEMP})
+		set (TMP_LOCATION $ENV{ORIGINAL_TEMP})
+	elseif(DEFINED ENV{TEMP})
+		set (TMP_LOCATION $ENV{TEMP})
+	else()
+		message(WARNING "Temp folder not found. CPack won't be able to create a proper installer.")
 	endif()
+	file(WRITE "${TMP_LOCATION}/source.txt" "${CMAKE_SOURCE_DIR}")
+	file(WRITE "${TMP_LOCATION}/mingwroot.txt" "${CPACK_MINGW_SYSTEM_PREFIX}")
 	string(REGEX REPLACE "\\." ";"  VERSIONING ${PROJECT_VERSION})
 	list(GET VERSIONING -1 LAST_ENTRY)
 	list(REMOVE_AT VERSIONING -1)
@@ -58,8 +58,22 @@ if(WIN32)
 	endforeach()
 	message(STATUS "Setting .exe version: ${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}.${VERSION_TWEAK}")
 
+	# Application manifest: sets the process code page to UTF-8 so narrow-string path conversions
+	# can't fail on characters outside the legacy code page (issue #1093).
+	set(PERFORMOUS_MANIFEST "${CMAKE_SOURCE_DIR}/win32/performous.manifest")
+	if(MINGW)
+		# MinGW has no manifest merging; embed it as the RT_MANIFEST (24) resource with ID 1.
+		set(PERFORMOUS_RC_MANIFEST "1 24 \"${PERFORMOUS_MANIFEST}\"")
+	else()
+		set(PERFORMOUS_RC_MANIFEST "")
+	endif()
+
 	set(RESOURCE_FILES "${CMAKE_BINARY_DIR}/performous.rc")
 	configure_file("../win32/performous.cmake.rc" "${RESOURCE_FILES}")
+	if(MSVC)
+		# MSVC merges .manifest sources into the linker-generated manifest.
+		list(APPEND RESOURCE_FILES "${PERFORMOUS_MANIFEST}")
+	endif()
 
 	if(MINGW)
 		# According to MinGW tools, we need to compile the rc file, and then link it into projects:
@@ -83,6 +97,10 @@ set(SOURCES ${SOURCE_FILES} ${HEADER_FILES} ${RESOURCE_FILES})
 
 # Build main executable
 add_executable(performous ${SUBSYSTEM_WIN32} ${SOURCES})
+if(MSVC)
+	# Our manifest already carries trustInfo; stop the linker adding a second copy.
+	target_link_options(performous PRIVATE /MANIFESTUAC:NO)
+endif()
 # Libraries
 
 find_package(Boost 1.70 CONFIG REQUIRED COMPONENTS program_options iostreams locale)
@@ -188,53 +206,105 @@ endif()
 # Activating webserver
 set(ENABLE_WEBSERVER AUTO CACHE STRING "Use webserver")
 set_property(CACHE ENABLE_WEBSERVER PROPERTY STRINGS AUTO ON OFF)
+set(SELF_BUILT_HTTPLIB "AUTO" CACHE STRING "rule to allow self build of HttpLib (cpp-httplib) dependency [NEVER|AUTO*|ALWAYS]")
 if("AUTO" STREQUAL "${ENABLE_WEBSERVER}")
 	# webserver not requested explicitly, best effort try to find it
-	find_package(cpprestsdk QUIET)
-	if (NOT cpprestsdk_FOUND)
-		find_package(CppRest QUIET)
-	endif()
-	if(cpprestsdk_FOUND OR CppRest_FOUND)
+	find_package(HttpLib QUIET)
+	if(HttpLib_FOUND)
 		message(STATUS "Webserver support: Enabled (automatically found)")
 	else()
-		message(STATUS "Webserver support: Disabled (cpprestsdk not found)")
-		SET (ENABLE_WEBSERVER OFF FORCE)
+		message(STATUS "Webserver support: Disabled (cpp-httplib not found)")
 	endif()
 elseif(ENABLE_WEBSERVER)
-	# webserver explicitly requested, make it mandatory
-	find_package(cpprestsdk)
-	if (NOT cpprestsdk_FOUND)
-		find_package(CppRest QUIET REQUIRED)
+	# webserver explicitly requested, make it mandatory. find_package(HttpLib
+	# REQUIRED) configures with a fatal error when cpp-httplib is missing, so
+	# reaching here without HttpLib_FOUND only happens on a stale cache.
+	find_package(HttpLib REQUIRED)
+	if(NOT HttpLib_FOUND)
+		message(WARNING "Webserver support: cpp-httplib was requested but not found; "
+			"clear the CMake cache or set SELF_BUILT_HTTPLIB=ALWAYS.")
 	endif()
-	if(cpprestsdk_FOUND OR CppRest_FOUND)
-		message(STATUS "Webserver support: Enabled (explicitly enabled)")
-	else()
+	message(STATUS "Webserver support: Enabled (explicitly enabled)")
+else()
 	# webserver explicitly disabled
-		message(STATUS "Webserver support: Disabled (explicitly disabled)")
-	endif()
+	message(STATUS "Webserver support: Disabled (explicitly disabled)")
 endif()
 
-# if cpprest is found, add it to the dependencies
-if(cpprestsdk_FOUND OR CppRest_FOUND)
-	# add other required dependencies then
-	# FIXME: move this to the CppRest package includes if possible
-	find_package(Boost 1.70 CONFIG REQUIRED COMPONENTS chrono thread)
-	find_package(OpenSSL REQUIRED)
-	if(cpprestsdk_FOUND)
-		target_link_libraries(performous PRIVATE cpprestsdk::cpprest)
-	else()
-		target_include_directories(performous SYSTEM PRIVATE ${CppRest_INCLUDE_DIRS})
-		target_link_libraries(performous PRIVATE ${CppRest_LIBRARIES})
+# if cpp-httplib is found, add it to the dependencies
+if(HttpLib_FOUND)
+	target_include_directories(performous SYSTEM PRIVATE ${HttpLib_INCLUDE_DIRS})
+	target_link_libraries(performous PRIVATE ${HttpLib_LIBRARIES})
+	# Distros that ship cpp-httplib precompiled (Debian/Ubuntu) bake
+	# CPPHTTPLIB_* defines into the library; the header must be compiled
+	# with the same defines or the ABI will not match.
+	target_compile_definitions(performous PRIVATE ${HttpLib_DEFINITIONS})
+	# The request handlers run on a single-threaded httplib::ThreadPool (see
+	# requesthandler.cc). When cpp-httplib is compiled with OpenSSL support
+	# (CPPHTTPLIB_OPENSSL_SUPPORT, as propagated above for distro prebuilt
+	# libraries), that pool's worker calls OPENSSL_thread_stop(), so OpenSSL
+	# must be linked. Only add it in that case; header-only builds without
+	# OpenSSL support keep the dependency-free link. The define may arrive
+	# from pkg-config with a leading "-D", so strip it before matching.
+	set(_httplib_defs "${HttpLib_DEFINITIONS}")
+	list(TRANSFORM _httplib_defs REPLACE "^-D" "")
+	if("CPPHTTPLIB_OPENSSL_SUPPORT" IN_LIST _httplib_defs)
+		find_package(OpenSSL REQUIRED)
+		target_link_libraries(performous PRIVATE OpenSSL::SSL OpenSSL::Crypto)
 	endif()
-	target_link_libraries(performous PRIVATE Boost::boost Boost::chrono OpenSSL::SSL OpenSSL::Crypto)
 	add_definitions("-DUSE_WEBSERVER")
+endif()
+
+# QR codes on screen (the webserver's address), with Nayuki's qrcodegen:
+#   AUTO: (default) only if qrcodegen is installed; nothing is downloaded.
+#   ON:   required; if it is not installed, a pinned copy is downloaded and SHA-256 verified (FindQrCodeGen.cmake).
+#   OFF:  not built.
+set(ENABLE_QRCODE AUTO CACHE STRING "QR codes on screen")
+set_property(CACHE ENABLE_QRCODE PROPERTY STRINGS AUTO ON OFF)
+# Only the webserver uses QR codes, so they are left out without it, whatever ENABLE_QRCODE says.
+# Anything else that comes to use them belongs in this condition.
+if(HttpLib_FOUND)
+	set(QRCODE_NEEDED TRUE)
+else()
+	set(QRCODE_NEEDED FALSE)
+endif()
+if(NOT QRCODE_NEEDED)
+	set(QrCodeGen_FOUND FALSE)
+elseif(ENABLE_QRCODE STREQUAL "AUTO")
+	set(QRCODEGEN_ALLOW_DOWNLOAD OFF)
+	find_package(QrCodeGen MODULE)
+elseif(ENABLE_QRCODE)
+	set(QRCODEGEN_ALLOW_DOWNLOAD ON)
+	find_package(QrCodeGen REQUIRED MODULE)
+else()
+	set(QrCodeGen_FOUND FALSE)
+endif()
+if(QrCodeGen_FOUND)
+	target_sources(performous PRIVATE qrcode.cc qrcode.hh)
+	target_link_libraries(performous PRIVATE QrCodeGen::QrCodeGen)
+	target_compile_definitions(performous PRIVATE USE_QRCODE)
+	message(STATUS "QR code support: Enabled")
+elseif(NOT QRCODE_NEEDED)
+	message(STATUS "QR code support: Disabled (only the webserver uses it, and that is disabled)")
+else()
+	# NOTICE, not STATUS, so that leaving an optional feature out stands out from the rest of the output
+	if(ENABLE_QRCODE STREQUAL "AUTO")
+		set(QRCODE_REASON "qrcodegen was not found")
+		set(QRCODE_HINT "To build it, install qrcodegen (libqrcodegencpp-dev on Debian and Ubuntu, libqrcodegencpp-devel on Fedora), or configure with -DENABLE_QRCODE=ON to download it.")
+	else()
+		set(QRCODE_REASON "ENABLE_QRCODE is OFF")
+		set(QRCODE_HINT "To build it, configure with -DENABLE_QRCODE=AUTO or -DENABLE_QRCODE=ON.")
+	endif()
+	message(NOTICE
+		"QR code support: Disabled: ${QRCODE_REASON}, so this optional feature is left out.\n"
+		"   The main menu will show the webserver's address as text only, without a QR code to scan.\n"
+		"   ${QRCODE_HINT}")
 endif()
 
 if(WIN32)
 	add_definitions("-DEPOXY_SHARED")
 	set(BIN_INSTALL .)  # Straight to Program Files/Performous with no bin subfolder.
-	if(ENABLE_WEBSERVER)
-	  target_link_libraries(performous PRIVATE wsock32 ws2_32)
+	if(HttpLib_FOUND)
+	  target_link_libraries(performous PRIVATE wsock32 ws2_32 iphlpapi)
 	endif()
 elseif(APPLE)
 	set(BIN_INSTALL MacOS)
@@ -245,7 +315,6 @@ endif()
 if(APPLE)
 	list(APPEND LIBS "-framework Accelerate -framework CoreFoundation")
 endif()
-list(APPEND LIBS ${FFTW3_LIBRARIES})
 
 find_package(Threads)
 target_link_libraries(performous PRIVATE ced aubio ${LIBS} PkgConfig::deps Threads::Threads)
@@ -292,10 +361,11 @@ if(WIN32)
 	set_target_properties(performous PROPERTIES OUTPUT_NAME "Performous")
 endif()
 
-if(WIN32 AND MSVC)
-#	target_compile_options(performous PUBLIC /WX)
-else()
-	target_compile_options(performous PUBLIC -Werror)
+if(PERFORMOUS_WERROR)
+	target_compile_options(performous PUBLIC ${PERFORMOUS_WERROR_FLAG})
+	if(fmt_VERSION VERSION_LESS 10)
+		target_compile_options(performous PUBLIC ${PERFORMOUS_FMT_FALSE_WARNINGS})
+	endif()
 endif()
 
 # Generate config.hh

@@ -9,6 +9,7 @@
 #include "platform.hh"
 #include "profiler.hh"
 #include "song.hh"
+#include "songcache.hh"
 
 #include "songorder/artist_song_order.hh"
 #include "songorder/creator_song_order.hh"
@@ -77,7 +78,8 @@ void Songs::reload() {
 	m_thread = std::make_unique<std::thread>([this]{ reload_internal(); });
 }
 
-const std::string SONGS_CACHE_JSON_FILE = "songs.json";
+// Not songs.json, which older versions use: they read the root as an array, and given this file 1.3.1 would terminate
+const std::string SONGS_CACHE_JSON_FILE = "songcache.json";
 
 void Songs::reload_internal() {
 	{
@@ -85,256 +87,125 @@ void Songs::reload_internal() {
 		m_songs.clear();
 		m_dirty = true;
 	}
-	SpdLogger::notice(LogSystem::SONGCACHE, "Reading song cache file...");
-	Profiler prof("songloader");
+	// An exception escaping this thread would terminate the program
+	try {
+		SpdLogger::notice(LogSystem::SONGCACHE, "Reading song cache file...");
+		Profiler prof("songloader");
 
-	auto cache = loadCache();
+		fs::path const cacheFile = PathCache::getCacheDir() / SONGS_CACHE_JSON_FILE;
+		auto const cache = SongCache::load(cacheFile);
 
-    prof("load-cache");
-	SpdLogger::notice(LogSystem::SONGCACHE, "Finished reading the song cache. Will now check songs on disk to update it if necessary.");
+		prof("load-cache");
+		SpdLogger::notice(LogSystem::SONGCACHE, "Finished reading the song cache ({} songs). Will now check songs on disk to update it if necessary.", cache.songs.size());
 
-	Paths systemSongs = PathCache::getPathsConfig("paths/system-songs");
-	Paths paths = PathCache::getPathsConfig("paths/songs");
-	paths.insert(paths.begin(), systemSongs.begin(), systemSongs.end());
+		Paths systemSongs = PathCache::getPathsConfig("paths/system-songs");
+		Paths paths = PathCache::getPathsConfig("paths/songs");
+		paths.insert(paths.begin(), systemSongs.begin(), systemSongs.end());
 
-	for (auto it = paths.begin(); m_loading && it != paths.end(); ++it) { //loop through stored directories from config
-		std::string msg{fmt::format("Scanning directory={}.", *it)};
-		try {
-			if (!fs::is_directory(*it)) {
-				SpdLogger::info(LogSystem::SONGS, "Not scanning directory={} (no such directory).", *it);
-				continue;
+		// Cache entries of the songs found, made as each is found: once in m_songs, the UI thread may change a song
+		auto cacheEntries = nlohmann::json::array();
+		auto failureEntries = nlohmann::json::array();  // Files rejected by the parser
+		for (auto it = paths.begin(); m_loading && it != paths.end(); ++it) { //loop through stored directories from config
+			std::string msg{fmt::format("Scanning directory={}.", *it)};
+			try {
+				if (!fs::is_directory(*it)) {
+					SpdLogger::info(LogSystem::SONGS, "Not scanning directory={} (no such directory).", *it);
+					continue;
+				}
+				size_t count = loadedSongs();
+				reload_internal(*it, cache, cacheEntries, failureEntries);
+				size_t diff = loadedSongs() - count;
+				if (diff > 0 && m_loading) {
+					fmt::format_to(std::back_inserter(msg), "\n{}Loaded {} songs.", SpdLogger::newLineDec, diff);
+					SpdLogger::info(LogSystem::SONGS, msg);
+				}
+			} catch (std::exception& e) {
+				fmt::format_to(std::back_inserter(msg), "\n{}Error scanning folder. Exception={}", SpdLogger::newLineDec, e.what());
+				SpdLogger::error(LogSystem::SONGS, msg);
 			}
-			size_t count = loadedSongs();
-			reload_internal(*it, cache);
-			size_t diff = loadedSongs() - count;
-			if (diff > 0 && m_loading) {
-				fmt::format_to(std::back_inserter(msg), "\n{}Loaded {} songs.", SpdLogger::newLineDec, diff);
-				SpdLogger::info(LogSystem::SONGS, msg);
-			}
-		} catch (std::exception& e) {
-			fmt::format_to(std::back_inserter(msg), "\n{}Error scanning folder. Exception={}", SpdLogger::newLineDec, e.what());
-			SpdLogger::error(LogSystem::SONGS, msg);
 		}
-	}
-	prof("build-list");
+		prof("build-list");
 
-	if (m_loading) dumpSongs_internal(); // Dump the songlist to file (if requested)
+		bool const completed = m_loading;  // False if the scan was cut short (exiting)
+		if (completed) dumpSongs_internal(cacheEntries); // Dump the songlist to file (if requested)
+		m_loading = false;
+		SpdLogger::notice(LogSystem::SONGS, "Done. Loaded {} songs.", loadedSongs());
+		if (completed) {
+			// A partial scan would drop the songs it did not reach from the cache
+			SongCache::save(cacheFile, std::move(cacheEntries), std::move(failureEntries));
+			SpdLogger::notice(LogSystem::SONGS, "Done updating cache.");
+		}
+	} catch (std::exception const& e) {
+		SpdLogger::error(LogSystem::SONGS, "Loading songs failed. Exception={}", e.what());
+	}
 	m_loading = false;
-	SpdLogger::notice(LogSystem::SONGS, "Done. Loaded {} songs.", loadedSongs());
-	CacheSonglist();
-	SpdLogger::notice(LogSystem::SONGS, "Done updating cache.");
 	doneLoading = true;
 }
 
-Songs::Cache Songs::loadCache() {
-	const fs::path songsMetaFile = PathCache::getCacheDir() / SONGS_CACHE_JSON_FILE;
-	auto jsonRoot = readJSON(songsMetaFile);
-	Cache cache;
-	for (auto const& songData : jsonRoot) {
-		auto song = std::make_shared<Song> (songData);
-		cache[song->filename.string()] = std::move(song);
-	}
-	return cache;
-}
-
-void Songs::CacheSonglist() {
-	auto jsonRoot = nlohmann::json::array();
-	std::shared_lock<std::shared_mutex> l(m_mutex);
-	for (auto const& song : m_songs) {
-		auto songObject = nlohmann::json::object();
-		if(!song->path.string().empty()) {
-			songObject["txtFileFolder"] = song->path.string();
-		}
-		if(!song->filename.string().empty()) {
-			songObject["txtFile"] = song->filename.string();
-		}
-		if(!song->title.empty()) {
-			songObject["title"] = song->title;
-		}
-		if(!song->artist.empty()) {
-			songObject["artist"] = song->artist;
-		}
-		if(!song->edition.empty()) {
-			songObject["edition"] = song->edition;
-		}
-		if (!song->tags.empty()) {
-			songObject["tags"] = song->tags;
-		}
-		if (!song->version.empty()) {
-			songObject["version"] = song->version;
-		}
-		if (song->year != 0) {
-			songObject["year"] = song->year;
-		}
-		if(!song->language.empty()) {
-			songObject["language"] = song->language;
-		}
-		if(!song->creator.empty()) {
-			songObject["creator"] = song->creator;
-		}
-		if (!song->providedBy.empty()) {
-			songObject["providedBy"] = song->providedBy;
-		}
-		if (!song->comment.empty()) {
-			songObject["comment"] = song->comment;
-		}
-		if(!song->genre.empty()) {
-			songObject["genre"] = song->genre;
-		}
-		if(!song->cover.string().empty()) {
-			songObject["cover"] = song->cover.string();
-		}
-		if(!song->background.string().empty()) {
-			songObject["background"] = song->background.string();
-		}
-		if(!song->music[TrackName::BGMUSIC].string().empty()) {
-			songObject["songFile"] = song->music[TrackName::BGMUSIC].string();
-		}
-		if (!song->music[TrackName::INSTRUMENTAL].string().empty()) {
-			songObject["instrumental"] = song->music[TrackName::INSTRUMENTAL].string();
-		}
-		if(!song->midifilename.string().empty()) {
-			songObject["midiFile"] = song->midifilename.string();
-		}
-		if(!song->video.string().empty()) {
-			songObject["videoFile"] = song->video.string();
-		}
-		if(!std::isnan(song->start)) {
-			songObject["start"] = song->start;
-		}
-		if (!std::isnan(song->end)) {
-			songObject["end"] = song->end;
-		}
-		if(!std::isnan(song->videoGap)) {
-			songObject["videoGap"] = song->videoGap;
-		}
-		if(!std::isnan(song->preview_start)) {
-			songObject["previewStart"] = song->preview_start;
-		}
-		if(!song->music[TrackName::INSTRUMENTAL].string().empty()) {
-			songObject["instrumental"] = song->music[TrackName::INSTRUMENTAL].string();
-		}
-		if(!song->music[TrackName::VOCAL_LEAD].string().empty()) {
-			songObject["vocals"] = song->music[TrackName::VOCAL_LEAD].string();
-		}
-		if(!song->music[TrackName::VOCAL_BACKING].string().empty()) {
-			songObject["vocalsBacking"] = song->music[TrackName::VOCAL_BACKING].string();
-		}
-		if(!song->music[TrackName::PREVIEW].string().empty()) {
-			songObject["preview"] = song->music[TrackName::PREVIEW].string();
-		}
-		if(!song->music[TrackName::GUITAR].string().empty()) {
-			songObject["guitar"] = song->music[TrackName::GUITAR].string();
-		}
-		if(!song->music[TrackName::BASS].string().empty()) {
-			songObject["bass"] = song->music[TrackName::BASS].string();
-		}
-		if(!song->music[TrackName::DRUMS].string().empty()) {
-			songObject["drums"] = song->music[TrackName::DRUMS].string();
-		}
-		if(!song->music[TrackName::DRUMS_SNARE].string().empty()) {
-			songObject["drumsSnare"] = song->music[TrackName::DRUMS_SNARE].string();
-		}
-		if(!song->music[TrackName::DRUMS_CYMBALS].string().empty()) {
-			songObject["drumsCymbals"] = song->music[TrackName::DRUMS_CYMBALS].string();
-		}
-		if(!song->music[TrackName::DRUMS_TOMS].string().empty()) {
-			songObject["drumsToms"] = song->music[TrackName::DRUMS_TOMS].string();
-		}
-		if(!song->music[TrackName::KEYBOARD].string().empty()) {
-			songObject["keyboard"] = song->music[TrackName::KEYBOARD].string();
-		}
-		if(!song->music[TrackName::GUITAR_COOP].string().empty()) {
-			songObject["guitarCoop"] = song->music[TrackName::GUITAR_COOP].string();
-		}
-		if(!song->music[TrackName::GUITAR_RHYTHM].string().empty()) {
-			songObject["guitarRhythm"] = song->music[TrackName::GUITAR_RHYTHM].string();
-		}
-
-		if (!song->m_bpms.empty()) {
-			songObject["bpm"] = 15 / song->m_bpms.front().step;
-		}
-
-		// Cache songtype also.
-		if(song->hasVocals()) {
-			songObject["vocalTracks"] = song->vocalTracks.size();
-		}
-		songObject["keyboardTracks"] = song->hasKeyboard();
-		songObject["drumTracks"] = song->hasDrums();
-		songObject["danceTracks"] = song->hasDance();
-		songObject["guitarTracks"] = song->hasGuitars();
-
-		// do not store loadStatus as FULL, as that is only true after it has been fully parsed
-		// a song loaded from cache only ever has the header information at best and should not be considered
-		// fully parsed
-		songObject["loadStatus"] = std::min(song->loadStatus, Song::LoadStatus::HEADER);
-
-		// Collate info
-		songObject["collateByTitle"] = song->collateByTitle;
-		songObject["collateByTitleOnly"] = song->collateByTitleOnly;
-		songObject["collateByArtist"] = song->collateByArtist;
-		songObject["collateByArtistOnly"] = song->collateByArtistOnly;
-
-		songObject["mtime"] = song->mtime;  // last modified time, for cache invalidation
-
-		if(songObject != nlohmann::json::object()) {
-			jsonRoot.emplace_back(std::move(songObject));
-		}
-	}
-
-	fs::path cacheDir = PathCache::getCacheDir() / SONGS_CACHE_JSON_FILE;
-	writeJSON(jsonRoot, cacheDir);
-	}
-
-void Songs::reload_internal(fs::path const& parent, Cache cache) {
+void Songs::reload_internal(fs::path const& parent, SongCache::Contents const& cache, nlohmann::json& cacheEntries, nlohmann::json& failureEntries) {
 	try {
 		std::regex expression(R"((\.txt|^song\.ini|^notes\.xml|\.sm)$)", std::regex_constants::icase);
+		std::regex ignoredFiles("^(\\._.*|\\.\\#.*)$");  // skip MacOS meta, common backup files
 		if (fs::is_empty(parent)) {
 			SpdLogger::notice(LogSystem::SONGS, "Empty directory={}, skipping from song search.", parent);
 			return;
 		}
 		auto iterator = fs::recursive_directory_iterator(parent, fs::directory_options::follow_directory_symlink);
 		auto maxDepth = iterator.depth() + 10;
-		for (const auto &dir : iterator) { //loop through files
+		for (; iterator != fs::recursive_directory_iterator(); ++iterator) { //loop through files
+			auto const& dir = *iterator;
 			if (!m_loading) return; // early return in case scanning is long and user wants to exit quickly
 			if (dir.is_directory()) {
-				continue;
-			}
-			if (iterator.depth() > maxDepth) {
-				SpdLogger::info(LogSystem::SONGS, ">>> Not scanning for songs on {}, maximum depth reached (possibly due to cyclic symlinks.)", parent);
+				// Don't descend any deeper: skipping only the files would still walk cyclic symlinks forever
+				if (iterator.depth() >= maxDepth) {
+					SpdLogger::info(LogSystem::SONGS, ">>> Not scanning for songs on {}, maximum depth reached (possibly due to cyclic symlinks.)", dir.path());
+					iterator.disable_recursion_pending();
+				}
 				continue;
 			}
 			fs::path p = dir.path();
 			if (!regex_search(p.filename().string(), expression)) {
 				continue; //if the folder does not contain any of the requested files, ignore it
 			}
-			std::regex ignoredFiles("^(\\._.*|\\.\\#.*)$");  // skip MacOS meta, common backup files
 			if ( regex_search(p.filename().string(), ignoredFiles)) {
 				SpdLogger::debug(LogSystem::SONGS, "Ignoring metadata/backup file {}", p.filename().string());
 				continue; // skip trying to load these files (which causes an exception log)
 			}
+			if (auto const failure = cache.failures.find(p); failure != cache.failures.end() && failure->second.isCurrent(p)) {
+				SpdLogger::info(LogSystem::SONGS, "Skipping file={}, which could not be loaded last time and has not changed since. Error={}", p, failure->second.error);
+				failureEntries.push_back(failure->second.toJson(p));
+				continue;
+			}
+			// Before parsing, so that a file changed during the parse is not taken as unchanged next time
+			auto const mtime = lastWriteTime(p);
+			auto const folderMtime = lastWriteTime(p.parent_path());
 			try { //found song file, make a new song with it.
 				auto song = std::shared_ptr<Song>{};
-				auto match = cache.find(p.string());
-				if ( match != cache.end()) {
-					// Check if the file has been modified since it was cached
-					auto currentMtime = fs::last_write_time(p).time_since_epoch().count();
-					if (match->second->mtime != 0 && match->second->mtime == currentMtime) {
-						song = match->second;
-					} else {
-						SpdLogger::info(LogSystem::SONGS, "Song={} has been modified on disk, re-reading.", p);
-						song = std::make_shared<Song> (p);
-					}
-				} else {
+				auto match = cache.songs.find(p);
+				if (match == cache.songs.end()) {
 					SpdLogger::info(LogSystem::SONGS, "Found song={}, which was not present in the cache.", p);
-					song = std::make_shared<Song> (p);
 				}
+				else if (match->second->cacheIsCurrent()) {
+					song = match->second;
+				}
+				else {
+					SpdLogger::info(LogSystem::SONGS, "Song={} or its folder has been modified on disk, re-reading.", p);
+				}
+				if (!song) song = std::make_shared<Song>(p.parent_path(), p);
+				cacheEntries.push_back(song->toCacheJson());  // Before the UI thread can see the song
 				std::unique_lock<std::shared_mutex> l(m_mutex);
 				m_songs.emplace_back(song); //put it in the database, if found twice will appear in double
 				m_database.addSong(song);
 				m_dirty = true;
 			} catch (SongParserException const& e) {
 				SpdLogger::warn(LogSystem::SONGS, "{}", e);
+				// Remembered only if the file could be read: a read error may be gone by the next start
+				if (mtime != 0 && std::ifstream(p).is_open()) {
+					failureEntries.push_back(SongCache::Failure{mtime, folderMtime, fmt::format("line {}: {}", e.line(), e.what())}.toJson(p));
+				}
+			} catch (std::exception const& e) {
+				// One song must not end the scan of the whole folder
+				SpdLogger::error(LogSystem::SONGS, "Error loading song={}. Exception={}", p, e.what());
 			}
 		}
 	} catch (std::exception const& e) {
@@ -385,7 +256,8 @@ void Songs::filter_internal() {
 		if (m_filter == std::string() && m_type == 0) {
 			std::shared_lock<std::shared_mutex> l(m_mutex);
 			filtered = m_songs;
-		} else {
+		}
+		else {
 			auto filter = icu::UnicodeString::fromUTF8(
 				UnicodeUtil::convertToUTF8(m_filter)
 			);
@@ -561,7 +433,7 @@ void Songs::sort_internal(bool descending) {
 
 std::shared_ptr<Song> Songs::currentPtr() const try {
 	return m_filtered.at(static_cast<size_t>(math_cover.getTarget()));
-} catch (std::out_of_range const& e) { return nullptr; }
+} catch (std::out_of_range const&) { return nullptr; }
 
 Song& Songs::current() try {
 	return *m_filtered.at(static_cast<size_t>(math_cover.getTarget()));
@@ -572,13 +444,14 @@ Song const& Songs::current() const try {
 } catch (std::out_of_range const& e) { throw std::runtime_error(std::string("songs/error: out-of-bounds access attempt for Songs: ") + e.what()); }
 
 namespace {
-	void dumpCover(xmlpp::Element* song, Song const& s, size_t num) {
+	/// folder: where the song list goes; the link is made in its covers folder, and named in the list relative to it
+	void dumpCover(xmlpp::Element* song, Song const& s, size_t num, fs::path const& folder) {
 		try {
-			std::string ext = s.cover.extension().string();
 			if (exists(s.cover)) {
-				std::string coverlink = fmt::format("covers/{:04d}{:1}", num, ".jpg");
-				if (fs::is_symlink(coverlink)) fs::remove(coverlink);
-				create_symlink(s.cover, coverlink);
+				std::string const coverlink = fmt::format("covers/{:04d}{}", num, s.cover.extension().string());
+				fs::path const link = folder / coverlink;
+				if (fs::is_symlink(link)) fs::remove(link);
+				create_symlink(s.cover, link);
 				xmlpp::set_first_child_text(xmlpp::add_child_element(song, "cover"), coverlink);
 			}
 		} catch (std::exception& e) {
@@ -600,15 +473,17 @@ namespace {
 			xmlpp::set_first_child_text(xmlpp::add_child_element(collate, "title"), s.collateByTitle);
 			xmlpp::set_first_child_text(xmlpp::add_child_element(song, "artist"), s.artist);
 			xmlpp::set_first_child_text(xmlpp::add_child_element(song, "title"), s.title);
-			if (!s.cover.empty()) dumpCover(song, s, i + 1);
+			if (!s.cover.empty()) dumpCover(song, s, i + 1, fs::path(filename).parent_path());
 		}
 		doc.write_to_file_formatted(filename, "UTF-8");
 	}
 }
 
-void Songs::dumpSongs_internal() const {
+void Songs::dumpSongs_internal(nlohmann::json const& cacheEntries) const {
 	if (m_songlist.empty()) return;
-	SongCollection svec = [&] { std::shared_lock<std::shared_mutex> l(m_mutex); return m_songs; }();
+	// Copies of the songs, read back from their cache entries: the main thread may be changing the songs themselves
+	SongCollection svec;
+	for (auto const& entry: cacheEntries) svec.push_back(std::make_shared<Song>(entry));
 	std::sort(svec.begin(), svec.end(), customComparator(&Song::collateByArtist, true));
 	fs::path coverpath = fs::path(m_songlist) / "covers";
 	fs::create_directories(coverpath);

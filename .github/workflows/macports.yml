@@ -25,7 +25,7 @@ on:
         description: 'Oldest GitHub-hosted Intel macOS runner currently available, used for the intel_target build.'
         required: false
         type: string
-        default: "macos-15-intel"
+        default: "macos-26-intel"
       arm_target:
         description: 'Newest macOS deployment target to verify against (runs natively on max_runner_arm/max_runner_intel).'
         required: false
@@ -62,7 +62,7 @@ jobs:
         boost boost.version=${{ inputs.boost_version }}
         cairo
         cmake
-        cpprestsdk boost.version=${{ inputs.boost_version }}
+        cpp-httplib
         dylibbundler
         ffmpeg7
         fftw-3-single
@@ -104,33 +104,14 @@ jobs:
           echo buildmakejobs 0 | tee -a /opt/local/etc/macports/macports.conf
           echo startupitem_type none | tee -a /opt/local/etc/macports/macports.conf
           echo build_arch $(uname -m) | tee -a /opt/local/etc/macports/macports.conf
-          #if [[ "$(uname -m)" == "arm64" ]]; then
-          #  echo universal_archs arm64 x86_64 | tee -a /opt/local/etc/macports/macports.conf
-          #fi
           echo build_arch $(uname -m) | tee -a /opt/local/etc/macports/macports.conf
           echo boost.version ${{ inputs.boost_version }} | tee -a /opt/local/etc/macports/macports.conf
-
-          sudo mkdir -p /opt/custom_portfiles/www/
-          sudo portindex \
-          /opt/local/var/macports/sources/rsync.macports.org/macports/release/tarballs/ports/
-          sudo cp -Rvf $(dirname $(port file cpprestsdk)) /opt/custom_portfiles/www/
-          sudo mkdir -p /opt/custom_portfiles/www/cpprestsdk/files
-
-          sudo cp -vf ./performous/.github/support-boost-1.87.patch /opt/custom_portfiles/www/cpprestsdk/files/
 
           sudo mkdir -p /opt/custom_portfiles/graphics/
           sudo cp -Rv $(dirname $(port file librsvg)) /opt/custom_portfiles/graphics/
 
           sudo cat <<EOF | sudo tee -a /opt/custom_portfiles/graphics/librsvg/Portfile
           configure.ldflags-append -Wl,-headerpad_max_install_names
-          EOF
-
-          #sudo cp -Rv $(dirname $(port file harfbuzz))/files /opt/custom_portfiles/graphics/harfbuzz/
-
-          sudo cat <<EOF | sudo tee -a /opt/custom_portfiles/www/cpprestsdk/Portfile
-            patchfiles-append support-boost-1.87.patch
-            configure.args-append -DCPPREST_EXCLUDE_WEBSOCKETS=ON
-            depends_build-delete port:websocketpp
           EOF
 
           sudo cat <<EOF | sudo tee /opt/local/etc/macports/sources.conf
@@ -163,10 +144,19 @@ jobs:
         id: restore_cache
         uses: Lord-Kamina/always-upload-cache/restore@refresh-cache
         with:
-          # Due to a very long-standing bug in cache, excluding only works if all specified paths have the same depth.
+          # An exclusion only removes a path matched at the same depth, never its descendants, and a matched directory
+          # is archived whole. To leave out the ports tree (var/macports/sources), exclude var/macports and add its
+          # children back one level down. The ports tree must stay out: 'port sync' has already written it as root
+          # before the restore, so extracting it fails and the whole cache counts as missed. var/macports/home is the
+          # build user's home: macOS may create unreadable folders there (Keychains, ContainerManager) and break the save.
           path: |
-            /opt/local/
+            /opt/local/*/*
             /Applications/MacPorts/
+            !/opt/local/etc/macports
+            !/opt/local/var/macports
+            /opt/local/var/macports/*
+            !/opt/local/var/macports/sources
+            !/opt/local/var/macports/home
           key: '${{ steps.cache-key.outputs.computed_cache_key }}'
 
       - name: Unlink Homebrew
@@ -189,6 +179,9 @@ jobs:
         run: |
           . "${{ github.workspace}}/performous/.github/try_binary_first.sh"
           set -x
+
+          sudo sed -i '' 's|+dbus|-dbus|g' $(port file glib2)
+
           if [[ "${{ steps.restore_cache.outputs.cache-hit }}" == "true" ]]; then
             echo "Installed but inactive ports: "
             sudo port -v installed inactive
@@ -196,17 +189,133 @@ jobs:
           else
             sudo portindex /opt/custom_portfiles
           fi
+          sudo portindex /opt/local/var/macports/sources/rsync.macports.org/macports/release/tarballs/ports/
+          sudo port -f uninstall dbus || true
 
-          echo buildfromsource ifneeded | tee -a /opt/local/etc/macports/macports.conf
-          echo keeplogs yes | tee -a /opt/local/etc/macports/macports.conf
-          sudo port install -s icu gettext-runtime
+          echo buildfromsource ifneeded | sudo tee -a /opt/local/etc/macports/macports.conf
+          echo keeplogs yes | sudo tee -a /opt/local/etc/macports/macports.conf
 
           set +x
           set +e
+
+          try_binary_first \
+            cmake-bootstrap \
+            ncurses \
+            p7zip
+
+          set -e
+
+          sudo port -s install \
+            brotli \
+            bzip2 \
+            expat \
+            icu \
+            gettext \
+            libffi \
+            libiconv \
+            libunistring \
+            libtasn1 \
+            libxml2 \
+            lzma \
+            xz \
+            zstd \
+            boost.version=${{ inputs.boost_version }}
+
+          set +e
+          try_binary_first \
+            autoconf \
+            autoconf-archive \
+            automake \
+            pkgconfig \
+            boost.version=${{ inputs.boost_version }}
+          set -e
+
+          sudo port -s install \
+            libidn2 \
+            nettle \
+            openssl \
+            pcre2 \
+            boost.version=${{ inputs.boost_version }}
+
+          # Activating the cached ports may have fetched a pcre2 binary built for the runner's macOS version
+          if ! otool -l /opt/local/lib/libpcre2-8.0.dylib | grep -q "minos ${{ matrix.target }}"; then
+            sudo port -N -n -s upgrade --force pcre2
+          fi
+
+          set +e
           sudo rm -rvf /opt/local/var/macports/build
 
+          try_binary_first \
+            bison \
+            cargo \
+            cctools \
+            clang-18 \
+            cmake \
+            coreutils \
+            libgcc \
+            gcc15 \
+            gcc15-libcxx \
+            docbook-xml \
+            docbook-xsl-nons \
+            flex \
+            gi-docgen \
+            git \
+            gmake \
+            gnutar \
+            gtk-doc \
+            itstool \
+            meson \
+            mm-common \
+            nasm \
+            ninja \
+            p7zip \
+            perl5 \
+            python314 \
+            py314-anytree \
+            py314-build \
+            py314-cython \
+            py314-docutils \
+            py314-flit_core \
+            py314-installer \
+            py314-jinja2 \
+            py314-libxml2 \
+            py314-lxml \
+            py314-mako \
+            py314-markdown \
+            py314-markupsafe \
+            py314-meson \
+            py314-packaging \
+            py314-pygments \
+            py314-pyproject_hooks \
+            py314-roman \
+            py314-setuptools \
+            py314-smartypants \
+            py314-toml \
+            py314-typogrify \
+            py314-wheel \
+            rust \
+            texinfo \
+            unzip \
+            boost.version=${{ inputs.boost_version }}
 
-          try_binary_first autoconf autoconf-archive automake bison cargo cctools clang-18 libgcc gcc15 gcc15-libcxx cmake docbook-xml docbook-xsl-nons flex gi-docgen git gmake gperf gtk-doc itstool meson mm-common nasm ninja p7zip perl5 pkgconfig py313-docutils py313-build py313-cython py313-installer py313-wheel python313 rust texinfo unzip vim websocketpp xmlto yasm boost.version=${{ inputs.boost_version }}
+          sudo port -s install \
+            libpixman \
+            boost.version=${{ inputs.boost_version }}
+
+          try_binary_first \
+            vim \
+            websocketpp \
+            xmlto \
+            yasm \
+            boost.version=${{ inputs.boost_version }}
+          set -e
+
+          sudo port -s install \
+            glib2-bootstrap \
+            glib2 \
+            gnutls \
+            p11-kit \
+            boost.version=${{ inputs.boost_version }}
 
           set -x
           sudo port -s install ${MACOS_DEPS} boost.version=${{ inputs.boost_version }}
@@ -217,22 +326,16 @@ jobs:
           sudo port -v uninstall gcc* clang* llvm* || true
           sudo port clean --all installed
 
-          # Deactivate everything but zstd before caching, in order to reduce the cache size. It's easier to do it like this than actually manually excluding zstd and its dependencies.
+          # Deactivate everything but gnutar and zstd before caching, in order to reduce the cache size. It's easier to do it like this than actually manually excluding zstd and its dependencies.
           sudo port -N rev-upgrade
 
-          # Try to prevent inactive depenndencies
+          # Try to prevent inactive dependencies
           sudo port -N activate active boost.version=${{ inputs.boost_version }}
-
-          sudo port -N uninstall leaves || true
+          sudo port setrequested gnutar
+          sudo port -N uninstall leaves and not glib2* || true
+          sudo port -N uninstall inactive || true
           sudo port deactivate -f installed
-          sudo port activate -f zstd boost.version=${{ inputs.boost_version }}
-          # Remove broken symlinks
-          # sudo find -L /opt/local -type d -path /opt/local/var/macports/software -prune -o -type l -exec ls -l {} \; -exec rm -fv {} \;
-          # Delete these folders, as we don't want the cache restore overwriting them.
-          # sudo rm -Rfv /opt/local/var/macports/sources/rsync.macports.org/macports/release/tarballs/base*
-          # sudo rm -Rfv /opt/local/var/macports/sources/rsync.macports.org/macports/release/tarballs/ports/_resources
-          # sudo rm -Rfv /opt/local/libexec/macports
-          # sudo rm -fv /opt/local/bin/port*
+          sudo port activate -f gnutar zstd boost.version=${{ inputs.boost_version }}
 
       - name: Get logs from last job
         if: ${{ !cancelled() }}
@@ -242,9 +345,10 @@ jobs:
           tar -czf ${{ github.workspace }}/MacPorts-log-${{ matrix.os }}.tar.gz ./logs ./build
           echo "log_path=${{ github.workspace }}/MacPorts-log-${{ matrix.os }}.tar.gz" >> $GITHUB_OUTPUT
 
-      - name: Clear Extended attributes
+      - name: Clear extended attributes & fix weird permissions.
         run: |
-          sudo find /opt/local/var -type d -a -perm 700 -exec chmod 755 {} \;
+          sudo find /opt/local/var -type d -a -perm 700 -ls -exec chmod 755 {} \;
+          sudo find /opt/local \( -not -perm -400 -o -not -perm -040 -o -not -perm -004 \) -exec chmod -v +r {} \; -ls
           sudo xattr -c -rsv /opt/local
 
       - name: Cache dependencies
@@ -252,17 +356,35 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          refresh-cache: true
-          # Due to a very long-standing bug in cache, excluding only works if all specified paths have the same depth.
+          # Pull requests can restore master's cache, but a cache they save belongs to the pull request alone. A pull
+          # request that restored a cache therefore saves nothing: a copy of master's (~750 MB per runner) would only
+          # push the repository past its 10 GB Actions cache limit and get other caches evicted, master's included,
+          # after which every build rebuilds all MacPorts dependencies from source (over 3 hours on Intel). A pull
+          # request that found no cache still saves its own, so that its next push does not rebuild them again.
+          refresh-cache: ${{ github.event_name != 'pull_request' }}
+          # An exclusion only removes a path matched at the same depth, never its descendants, and a matched directory
+          # is archived whole. To leave out the ports tree (var/macports/sources), exclude var/macports and add its
+          # children back one level down. The ports tree must stay out: 'port sync' has already written it as root
+          # before the restore, so extracting it fails and the whole cache counts as missed. var/macports/home is the
+          # build user's home: macOS may create unreadable folders there (Keychains, ContainerManager) and break the save.
           path: |
-            /opt/local/
+            /opt/local/*/*
             /Applications/MacPorts/
+            !/opt/local/etc/macports
+            !/opt/local/var/macports
+            /opt/local/var/macports/*
+            !/opt/local/var/macports/sources
+            !/opt/local/var/macports/home
           key: '${{ steps.cache-key.outputs.computed_cache_key }}'
+
+      - name: Verify installed dependencies
+        run: |
+          sudo port activate -f installed boost.version=${{ inputs.boost_version }}
+          sudo port -v contents ${MACOS_DEPS}
 
       - name: Build package
         id: build_package
         run: |
-          sudo port activate -f installed boost.version=${{ inputs.boost_version }}
           cd performous/osx-utils
           chmod +x ./macos-bundler.py
           python3 -m venv ./bundler-venv
@@ -274,6 +396,12 @@ jobs:
           cp -v ${PACKAGE_PATH} ${MASTER_PACKAGE_PATH}
           echo "ARTIFACT_PATH=${PACKAGE_PATH}" >> ${GITHUB_ENV}
           echo "MASTER_ARTIFACT_PATH=${MASTER_PACKAGE_PATH}" >> ${GITHUB_ENV}
+          # The debug info of a macOS build lives in the object files of the build folder, so the bundler
+          # gathers it into Performous.app.dSYM. Ship it next to the .dmg, so crashes and backtraces from
+          # this exact build can be symbolicated.
+          DSYM_PATH="${{ github.workspace }}/performous/osx-utils/out/Performous-${{ inputs.package_complete_version }}-$(uname -m).dSYM.zip"
+          ditto -c -k --keepParent "${{ github.workspace }}/performous/osx-utils/out/Performous.app.dSYM" "${DSYM_PATH}"
+          echo "DSYM_PATH=${DSYM_PATH}" >> ${GITHUB_ENV}
           # Multiple matrix entries can share the same architecture (e.g. arm64 at both intel_target and
           # arm_target), so the upload-artifact *name* needs to stay unique across the whole workflow run
           # even though the underlying file on disk keeps its normal name. Only tag non-min builds, so the
@@ -281,9 +409,11 @@ jobs:
           if [[ "${{ matrix.is_min }}" == "true" ]]; then
             echo "ARTIFACT_NAME=$(basename ${PACKAGE_PATH})" >> ${GITHUB_ENV}
             echo "MASTER_ARTIFACT_NAME=$(basename ${MASTER_PACKAGE_PATH})" >> ${GITHUB_ENV}
+            echo "DSYM_NAME=$(basename ${DSYM_PATH})" >> ${GITHUB_ENV}
           else
             echo "ARTIFACT_NAME=$(basename ${PACKAGE_PATH} .dmg)-macos${{ matrix.target }}.dmg" >> ${GITHUB_ENV}
             echo "MASTER_ARTIFACT_NAME=$(basename ${MASTER_PACKAGE_PATH} .dmg)-macos${{ matrix.target }}.dmg" >> ${GITHUB_ENV}
+            echo "DSYM_NAME=$(basename ${DSYM_PATH} .dSYM.zip)-macos${{ matrix.target }}.dSYM.zip" >> ${GITHUB_ENV}
           fi
       - name: Run unittests directly called.
         run: |
@@ -293,6 +423,10 @@ jobs:
         run: |
           cd "${{ github.workspace }}/performous/build"
           make test
+
+      - name: Verify .app bundle is created correctly
+        run: |
+          "${{ github.workspace}}/performous/.github/check_dylib_targets.sh" "${{ github.workspace }}/performous/osx-utils/out/Performous.app/Contents/Resources/lib/" ${{ matrix.target }}
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -308,6 +442,13 @@ jobs:
           name: ${{ env.MASTER_ARTIFACT_NAME }}
           path: ${{ env.MASTER_ARTIFACT_PATH }}
 
+      - name: Upload debug symbols
+        if: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/master' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.DSYM_NAME }}
+          path: ${{ env.DSYM_PATH }}
+
       - name: Upload artifacts to tagged release
         id: upload_assets
         # Only the intel_target builds (widest end-user compatibility) become the official release asset;
@@ -319,7 +460,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           release_id: ${{ inputs.release_id }}
-          file: ${{ env.ARTIFACT_PATH }}
+          file: ${{ env.ARTIFACT_PATH }};${{ env.DSYM_PATH }}
 
       - name: Upload logs
         if: ${{ steps.get-logs.outputs.log_path != null && !cancelled() }}

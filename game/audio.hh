@@ -73,6 +73,9 @@ struct Device {
 extern int getBackend();
 class ConfigItem;
 
+/** Values of the audio/pass-through option; must match the order of its enum in schema.xml **/
+enum class PassThroughMode : unsigned short { Off = 0, On = 1, SingingOnly = 2 };
+
 /** @short High level audio playback API **/
 class Audio {
 	friend int getBackend();
@@ -111,6 +114,8 @@ class Audio {
 	void stopMusic(Game&);
 	/** Fades music out **/
 	void fadeout(Game&, double time = 1.0);
+	/** Fades out the currently playing music in place, keeping its position readable until it ends **/
+	void fadeoutCurrent(double time = 1.0);
 	/** Get the length of the currently playing song, in seconds. **/
 	double getLength() const;
 	/**
@@ -128,6 +133,8 @@ class Audio {
 	void togglePause() { pause(!isPaused()); }
 	void pause(bool state = true);
 	bool isPaused() const;
+	/** Tell whether a song is being sung or practiced, for the audio/pass-through "Singing Only" setting **/
+	void setSinging(bool singing);
 	/** Toggle synth playback **/
 	void toggleSynth(Notes const&);
 	/** Toggle center channel suppressor **/
@@ -156,6 +163,8 @@ class Music {
 	double srate; ///< Sample rate
 	std::int64_t m_pos = 0; ///< Current sample position
 	bool m_preview;
+	Audio::Files m_files;  ///< To say whose preview beats were found
+	bool m_previewBeatsFound = false;
 	class AudioClock m_clock;
 	Seconds durationOf(std::int64_t samples) const { return 1.0s * samples / srate / 2.0; }
 	float* sampleStartPtr = nullptr;
@@ -174,7 +183,7 @@ class Music {
 	double duration() const;
 	/// Prepare (seek) all tracks to current position, return true when done (nonblocking)
 	bool prepare();
-	void trackFade(std::string const& name, double fadeLevel);
+	void trackFade(std::string const& name, double level);
 	void trackPitchBend(std::string const& name, double pitchFactor);
 
   private:

@@ -6,6 +6,9 @@
 #include "i18n.hh"
 
 #include <iostream>
+#include <string>
+#include <string_view>
+#include <system_error>
 
 Database::Database(fs::path const& filename): m_filename(filename) {
 	load();
@@ -15,18 +18,63 @@ Database::~Database() {
 	save();
 }
 
+namespace {
+	/// Loads the entries one by one, so that a bad entry is left out instead of stopping the load:
+	/// save() writes only what was loaded, so every entry after a bad one would be lost for good.
+	/// @return how many entries were left out
+	template <typename List> unsigned loadEach(List& list, xmlpp::NodeSet const& nodes, std::string_view what, fs::path const& filename) {
+		unsigned skipped = 0;
+		for (auto const& node: nodes) {
+			try {
+				list.load(xmlpp::NodeSet{node});
+			} catch (std::exception const& e) {
+				++skipped;
+				SpdLogger::error(LogSystem::DATABASE, "Left out a bad {} entry at line {} of {}: {}", what, node->get_line(), filename, e.what());
+			}
+		}
+		return skipped;
+	}
+
+	/// Keeps a copy of a database file that could not be fully loaded, because the next save writes only what was loaded.
+	/// An older copy is not replaced: it may hold scores that the newer file no longer has.
+	void backupBadDatabase(fs::path const& file) {
+		fs::path backup = file;
+		backup += ".bad";
+		for (unsigned n = 1; exists(backup); ++n) {
+			backup = file;
+			backup += ".bad." + std::to_string(n);
+		}
+		std::error_code ec;
+		fs::copy_file(file, backup, ec);
+		if (ec)
+			SpdLogger::error(LogSystem::DATABASE, "Could not save a copy of the bad database file as {} ({})", backup, ec.message());
+		else
+			SpdLogger::notice(LogSystem::DATABASE, "Saved a copy of the bad database file as {}", backup);
+	}
+}
+
 void Database::load() {
 	if (!exists(m_filename)) return;
+	bool bad = false;
 	try {
 		xmlpp::DomParser domParser(m_filename.string());
 		xmlpp::Node* nodeRoot = domParser.get_document()->get_root_node();
-		m_players.load(nodeRoot->find("/performous/players/player"));
-		m_songs.load(nodeRoot->find("/performous/songs/song"));
-		m_hiscores.load(nodeRoot->find("/performous/hiscores/hiscore"));
+		unsigned skipped = 0;
+		skipped += loadEach(m_players, nodeRoot->find("/performous/players/player"), "player", m_filename);
+		skipped += loadEach(m_songs, nodeRoot->find("/performous/songs/song"), "song", m_filename);
+		skipped += loadEach(m_hiscores, nodeRoot->find("/performous/hiscores/hiscore"), "hiscore", m_filename);
+		bad = skipped > 0;
+		auto const merged = m_songs.mergeDuplicates();
+		for (auto const& [from, to]: merged)
+			m_hiscores.moveScores(from, to);
+		if (!merged.empty())
+			SpdLogger::notice(LogSystem::DATABASE, "Merged {} duplicate songs and moved their hiscores (#992).", merged.size());
 		SpdLogger::info(LogSystem::DATABASE, "Loaded {} players, {} songs, and {} hiscores from {}.", m_players.count(), m_songs.size(), m_hiscores.size(), m_filename);
 	} catch (std::exception const& e) {
+		bad = true;
 		SpdLogger::error(LogSystem::DATABASE, "Error loading file={}, error={}", m_filename, e.what());
 	}
+	if (bad) backupBadDatabase(m_filename);
 }
 
 void Database::save() {
@@ -57,27 +105,45 @@ Players const& Database::getPlayers() const {
 	return m_players;
 }
 
+namespace {
+	/// The song for a log message, which may be about having no song at all.
+	std::string describe(SongPtr const& s) {
+		return s ? "artist=" + s->artist + ", title=" + s->title + ", file=" + s->filename.string() : "no song given";
+	}
+}
+
 void Database::addSong(std::shared_ptr<Song> s) {
 	m_songs.addSong(s);
 }
 
 void Database::addHiscore(std::shared_ptr<Song> s) {
-	auto maybe_playerid = m_players.lookup(m_players.current().name);
-	if (!maybe_playerid.has_value()) {
-		SpdLogger::error(LogSystem::DATABASE, "Cannot find player id for player={}", m_players.current().name);
+	auto const maybe_playerid = m_players.currentId();
+	if (!maybe_playerid) {
+		// ScreenPlayers doesn't call this without a selected player, so this should not happen
+		SpdLogger::error(LogSystem::DATABASE, "No player selected -- hiscore NOT written.");
 		return;
 	}
 	auto playerid = maybe_playerid.value();
-	unsigned score = scores.front().score;
-	std::string track = scores.front().track;
+	ScoreItem const& hiscore = scores.front();
 	const auto songid = m_songs.lookup(s);
 	if(!songid.has_value()) {
-		SpdLogger::error(LogSystem::DATABASE, "Invalid song ID for song: artist={}, title={}", s->artist, s->title);
+		SpdLogger::error(LogSystem::DATABASE, "Invalid song ID for song: {}", describe(s));
 		return;
 	}
 	unsigned short level = config["game/difficulty"].ui();
-	m_hiscores.addHiscore(score, playerid, songid.value(), level, track);
-	SpdLogger::info(LogSystem::DATABASE, "Added new hiscore. Score={} on track={} for song id={}, on level={}", score, track, songid.value(), level);
+	m_hiscores.addHiscore(hiscore.score, playerid, songid.value(), level, hiscore.track);
+	// Remember which player was selected for this score's source device, so it can be pre-selected next time.
+	if (!hiscore.player_id.empty()) playersByDevices[hiscore.player_id] = playerid;
+	SpdLogger::info(LogSystem::DATABASE, "Added new hiscore. Score={} on track={} for song id={}, on level={}", hiscore.score, hiscore.track, songid.value(), level);
+}
+
+std::optional<PlayerId> Database::rememberedPlayerForDevice(std::string const& deviceId) const {
+	if (deviceId.empty()) return std::nullopt;
+
+	auto const it = playersByDevices.find(deviceId);
+	if (it == playersByDevices.end()) return std::nullopt;
+
+	return it->second;
 }
 
 bool Database::reachedHiscore(std::shared_ptr<Song> s) const {
@@ -85,7 +151,7 @@ bool Database::reachedHiscore(std::shared_ptr<Song> s) const {
 	const auto track = scores.front().track;
 	const auto songid = m_songs.lookup(s);
 	if (!songid) {
-		SpdLogger::error(LogSystem::DATABASE, "Invalid song ID for song: artist={}, title={}", s->artist, s->title);
+		SpdLogger::error(LogSystem::DATABASE, "Invalid song ID for song: {}", describe(s));
 		return false;
 	}
 	unsigned short level = config["game/difficulty"].ui();
@@ -127,7 +193,7 @@ unsigned Database::getHiscore(SongPtr const& s) const {
 
 		return m_hiscores.getHiscore(songid);
 	} catch (const std::exception& e) {
-		SpdLogger::error(LogSystem::DATABASE, "Invalid song ID for song: artist={}, title={}, error={}", s->artist, s->title, e.what());
+		SpdLogger::error(LogSystem::DATABASE, "Invalid song ID for song: {}, error={}", describe(s), e.what());
 		throw;
 	}
 }
@@ -138,8 +204,7 @@ std::vector<HiscoreItem> Database::getHiscores(SongPtr const& s) const {
 
 		return m_hiscores.getHiscores(songid);
 	} catch (const std::exception& e) {
-		SpdLogger::error(LogSystem::DATABASE, "Invalid song ID for song: artist={}, title={}, error={}", s->artist, s->title, e.what());
+		SpdLogger::error(LogSystem::DATABASE, "Invalid song ID for song: {}, error={}", describe(s), e.what());
 		throw;
 	}
 }
-

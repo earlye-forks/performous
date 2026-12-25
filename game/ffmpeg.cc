@@ -115,7 +115,7 @@ bool AudioBuffer::read(float* begin, std::int64_t samples, std::int64_t pos, flo
 		else negative_samples = samples;
 
 		// put zeros to negative positions
-		std::fill(begin, begin + negative_samples, 0);
+		std::fill(begin, begin + negative_samples, 0.0f);
 
 		if (negative_samples == samples) return true;
 
@@ -142,7 +142,7 @@ bool AudioBuffer::read(float* begin, std::int64_t samples, std::int64_t pos, flo
 		// in case request position is not in the current possible range, we trigger a seek
 		// Note: m_write_pos is not checked on purpose: if pos is after
 		// m_write_pos, zeros present in buffer will be returned
-		std::fill(begin, begin + samples, 0);
+		std::fill(begin, begin + samples, 0.0f);
 		m_read_pos = pos + samples;
 		m_seek_asked = true;
 		std::fill(m_data.begin(), m_data.end(), 0);
@@ -174,7 +174,7 @@ AudioBuffer::AudioBuffer(fs::path const& file, unsigned rate, size_t size):
 				if (m_seek_asked) {
 					m_seek_asked = false;
 					m_write_pos = m_read_pos;
-					auto seek_pos = static_cast<double>(m_read_pos) / double(AV_TIME_BASE);
+					auto seek_pos = static_cast<double>(m_read_pos) / double(m_sps);  // m_read_pos counts interleaved samples
 
 					UnlockGuard<decltype(l)> unlocked(l); // release lock during seek
 					ffmpeg->seek(seek_pos);
@@ -193,9 +193,17 @@ AudioBuffer::AudioBuffer(fs::path const& file, unsigned rate, size_t size):
 					// was asked and return back reading frames
 					m_cond.wait(l, [this]{ return m_quit || m_seek_asked; });
 				} catch (const std::exception& e) {
-					UnlockGuard<decltype(l)> unlocked(l); // unlock while doing IOs
-					SpdLogger::error(LogSystem::FFMPEG, "Error={}.", e.what());
-					if (++errors > 2) SpdLogger::error(LogSystem::FFMPEG, "Terminating due to multiple errors.");
+					{
+						UnlockGuard<decltype(l)> unlocked(l); // unlock while doing IOs
+						SpdLogger::error(LogSystem::FFMPEG, "Error={}.", e.what());
+					}
+					if (++errors > 2) {
+						SpdLogger::error(LogSystem::FFMPEG, "Terminating due to multiple errors.");
+						// Stop decoding as if at EOF instead of retrying forever; a seek may still restart it
+						m_eof_pos = m_write_pos;
+						m_cond.wait(l, [this]{ return m_quit || m_seek_asked; });
+						errors = 0;
+					}
 				}
 			}
 		});
@@ -286,7 +294,8 @@ FFmpeg::FFmpeg(fs::path const& _filename, int mediaType) : m_filename(_filename)
 	}
 
 	decltype(m_codecContext) pCodecCtx{avcodec_alloc_context3(codec), avcodec_free_context};
-	avcodec_parameters_to_context(pCodecCtx.get(), m_formatContext->streams[m_streamId]->codecpar);
+	if (!pCodecCtx) throw Error(*this, AVERROR(ENOMEM), __PRETTY_FUNCTION__);
+	FFMPEG_CHECKED(avcodec_parameters_to_context, (pCodecCtx.get(), m_formatContext->streams[m_streamId]->codecpar), __PRETTY_FUNCTION__);
 	{
 		static std::mutex s_avcodec_mutex;
 		// ffmpeg documentation is clear on the fact that avcodec_open2 is not thread safe.
@@ -463,6 +472,7 @@ void FFmpeg::handleOneFrame() {
 	bool read_one = false;
 	do {
 				std::unique_ptr<AVPacket, std::function<void(AVPacket*)>> pkt(av_packet_alloc(), [] (auto *pkt) { av_packet_free(&pkt); });
+		if (!pkt) throw Error(*this, AVERROR(ENOMEM), __PRETTY_FUNCTION__);
 		auto ret = av_read_frame(m_formatContext.get(), pkt.get());
 		if(ret == AVERROR_EOF) {
 			// End of file: no more data to read.
@@ -505,6 +515,7 @@ void FFmpeg::handleSomeFrames() {
 		int ret;
 		do {
 		uFrame frame{av_frame_alloc()};
+		if (!frame) throw Error(*this, AVERROR(ENOMEM), __PRETTY_FUNCTION__);
 		ret = avcodec_receive_frame(m_codecContext.get(), frame.get());
 		if (ret == AVERROR_EOF) {
 			// End of file: no more data.
@@ -544,19 +555,24 @@ void VideoFFmpeg::processFrame(uFrame frame) {
 
 void AudioFFmpeg::processFrame(uFrame frame) {
 	// resample to output
-	std::int16_t *output;
 	int out_samples = swr_get_out_samples(m_resampleContext.get(), frame->nb_samples);
-	av_samples_alloc((std::uint8_t**)&output, nullptr, AUDIO_CHANNELS, out_samples,
-			AV_SAMPLE_FMT_S16, 0);
-	out_samples = swr_convert(m_resampleContext.get(), (std::uint8_t**)&output, out_samples,
-			(const std::uint8_t**)&frame->data[0], frame->nb_samples);
-	// The output is now an interleaved array of 16-bit samples
-	if (m_position_in_48k_frames == -1) {
-		m_position_in_48k_frames = static_cast<std::int64_t>(m_position * m_rate + 0.5f);
+	check(out_samples, __PRETTY_FUNCTION__);
+	if (out_samples > 0) { // av_samples_alloc() rejects 0 samples
+		std::uint8_t *data = nullptr;
+		FFMPEG_CHECKED(av_samples_alloc, (&data, nullptr, AUDIO_CHANNELS, out_samples,
+				AV_SAMPLE_FMT_S16, 0), __PRETTY_FUNCTION__);
+		// Frees the buffer on every path, including when handleAudioData() throws
+		std::unique_ptr<std::int16_t, void(*)(void*)> output{reinterpret_cast<std::int16_t*>(data), av_free};
+		out_samples = swr_convert(m_resampleContext.get(), &data, out_samples,
+				(const std::uint8_t**)&frame->data[0], frame->nb_samples);
+		check(out_samples, __PRETTY_FUNCTION__);
+		// The output is now an interleaved array of 16-bit samples
+		if (m_position_in_48k_frames == -1) {
+			m_position_in_48k_frames = static_cast<std::int64_t>(m_position * m_rate + 0.5f);
+		}
+		handleAudioData(output.get(), out_samples * AUDIO_CHANNELS, m_position_in_48k_frames * AUDIO_CHANNELS /* pass in samples */);
+		m_position_in_48k_frames += out_samples;
 	}
-	handleAudioData(output, out_samples * AUDIO_CHANNELS, m_position_in_48k_frames * AUDIO_CHANNELS /* pass in samples */);
-	av_freep(&output);
-	m_position_in_48k_frames += out_samples;
 	m_position += frame->nb_samples * av_q2d(m_formatContext->streams[m_streamId]->time_base);
 }
 

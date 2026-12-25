@@ -3,6 +3,7 @@
 #include "animvalue.hh"
 #include "fs.hh"
 #include "screen.hh"
+#include "songcache.hh"
 #include "songorder.hh"
 #include "utils/cycle.hh"
 
@@ -10,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <nlohmann/json_fwd.hpp>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -24,7 +26,6 @@ class Database;
 /// songs class for songs screen
 class Songs {
   public:
-	using Cache = std::unordered_map<std::string, std::shared_ptr<Song>>;
 	Songs(const Songs&) = delete;
 	const Songs& operator=(const Songs&) = delete;
 	/// constructor
@@ -75,20 +76,17 @@ class Songs {
 	/// Change sorting mode (diff is normally -1 or 1)
 	void sortChange(Game&, SortChange diff);
 	void sortSpecificChange(unsigned short sortOrder, bool descending = false);
-	/// parses file into Song &tmp
-	void parseFile(Song& tmp);
 	std::atomic<bool> doneLoading{ false };
 	std::atomic<bool> displayedAlert{ false };
 	size_t loadedSongs() const { std::shared_lock<std::shared_mutex> l(m_mutex); return m_songs.size(); }
 	void addSongOrder(SongOrderPtr);
 
   private:
-	Cache loadCache();
-	void CacheSonglist();
-
-	void dumpSongs_internal() const;
+	void dumpSongs_internal(nlohmann::json const& cacheEntries) const;
 	void reload_internal();
-	void reload_internal(fs::path const& p, Cache cache);
+	/// Scan one songs folder; appends the cache entry of each song found to cacheEntries, and of each file the parser
+	/// rejected to failureEntries
+	void reload_internal(fs::path const& p, SongCache::Contents const& cache, nlohmann::json& cacheEntries, nlohmann::json& failureEntries);
 	void randomize_internal();
 	void filter_internal();
 	void sort_internal(bool descending = false);

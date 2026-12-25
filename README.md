@@ -18,7 +18,7 @@ This repository is a fork of the upstream [Performous](https://github.com/perfor
 If you are re-mirroring this fork from a newer upstream release, see the fork's NQAF prompt history for the prompts that produced the current changes, and re-apply them.
 
 # Pre-compiled builds
-Performous currently builds on Windows(MSVC and MinGW-w64), macOS, and various versions of Ubuntu, Debian, Fedora, as well as an AppImage build.
+Performous currently builds on Windows(MSVC and MSYS2), macOS, and various versions of Ubuntu, Debian, Fedora, as well as an AppImage build.
 
 - Latest Performous Release: https://github.com/performous/performous/releases/latest
 - Weekly BETA builds from the `master` branch: https://nightly.link/performous/performous/workflows/build_and_release/master?preview

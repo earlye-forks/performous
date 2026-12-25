@@ -1,38 +1,93 @@
-cmake_minimum_required(VERSION 3.24)
 include(GoogleTest)
 
 set(SOURCE_FILES
 	"analyzertest.cc"
+	"analyzervoicetest.cc"
 	"colortest.cc"
 	"configitemtest.cc"
+	"configurationtest.cc"
 	"cycletest.cc"
+	"danceenginetest.cc"
+	"databasetest.cc"
 	"fixednotegraphscalertest.cc"
+	"fstest.cc"
+	"gamerecordertest.cc"
+	"gamereplay.cc"
+	"gamereplaytest.cc"
+	"guitarenginetest.cc"
+	"hiscoretest.cc"
 	"microphones_test.cc"
+	"midifiletest.cc"
+	"midiparsertest.cc"
+	"notepowertest.cc"
+	"notestarstest.cc"
 	"notegraphscalerfactorytest.cc"
+	"playerstest.cc"
+	"playlisttest.cc"
+	"previewbeatstest.cc"
+	"singsessionsetuptest.cc"
+	"songparserfactorytest.cc"
+	"smsongparsertest.cc"
+	"songcachetest.cc"
+	"songitemstest.cc"
+	"txtsongparsertest.cc"
+	"relativedatetest.cc"
 	"ringbuffertest.cc"
 	"utiltest.cc"
+	"vocalenginetest.cc"
+	"xmlsongparsertest.cc"
 	"imagetypetest.cc"
+	"texturejobqueuetest.cc"
 
 	"main.cc"
 	"printer.cc"
+	"stubs.cc"
 )
 set(GAME_SOURCES
 	"../game/analyzer.cc"
 	"../game/color.cc"
 	"../game/configitem.cc"
+	"../game/configuration.cc"
+	"../game/danceengine.cc"
+	"../game/database.cc"
 	"../game/dynamicnotegraphscaler.cc"
 	"../game/execname.cc"
 	"../game/fixednotegraphscaler.cc"
 	"../game/fs.cc"
+	"../game/gamerecorder.cc"
+	"../game/guitarengine.cc"
+	"../game/hiscore.cc"
 	"../game/image.cc"
+	"../game/libxml++-impl.cc"
 	"../game/log.cc"
 	"../game/microphones.cc"
 	"../game/musicalscale.cc"
 	"../game/notes.cc"
 	"../game/notegraphscalerfactory.cc"
 	"../game/platform.cc"
+	"../game/players.cc"
+	"../game/playlist.cc"
+	"../game/previewbeats.cc"
+	"../game/singsessionsetup.cc"
+	"../game/relative_date.cc"
 	"../game/tone.cc"
 	"../game/util.cc"
+	"../game/vocalengine.cc"
+
+	"../game/i18n.cc"
+	"../game/midifile.cc"
+	"../game/midiparser.cc"
+	"../game/json.cc"
+	"../game/song.cc"
+	"../game/songcache.cc"
+	"../game/songitems.cc"
+	"../game/songparser-ini.cc"
+	"../game/songparser-sm.cc"
+	"../game/songparser-txt.cc"
+	"../game/songparser-xml.cc"
+	"../game/songparserfactory.cc"
+	"../game/songparserutil.cc"
+	"../game/unicode.cc"
 )
 
 set(GTEST_REQUIRED "")
@@ -47,8 +102,9 @@ if(GTest_FOUND)
 	message(STATUS "Testing enabled: Building test host")
 
 	set(SOURCES ${SOURCE_FILES} ${HEADER_FILES} ${GAME_SOURCES})
-	
+
 	add_executable(performous_test ${SOURCES})
+	target_compile_definitions(performous_test PRIVATE REPLAY_DIR="${CMAKE_CURRENT_SOURCE_DIR}/replays")
 
 	find_package(Boost 1.70 CONFIG REQUIRED COMPONENTS program_options iostreams locale)
 	target_link_libraries(performous_test PRIVATE Boost::boost Boost::iostreams Boost::program_options Boost::locale)
@@ -64,6 +120,11 @@ if(GTest_FOUND)
 	find_package(ICU 65 REQUIRED uc data i18n io)
 	target_link_libraries(performous_test PRIVATE ICU::uc ICU::data ICU::i18n ICU::io)
 
+	find_package(LibXML++ REQUIRED)
+	target_include_directories(performous_test SYSTEM PRIVATE ${LibXML++_INCLUDE_DIRS})
+	target_link_libraries(performous_test PRIVATE ${LibXML++_LIBRARIES})
+
+	target_link_libraries(performous_test PRIVATE ced) # Found or built by game/CMakeLists.txt
 
 	find_package(Spdlog REQUIRED MODULE)
 
@@ -74,12 +135,13 @@ if(GTest_FOUND)
 
 	target_include_directories(performous_test PRIVATE ".." "../game" "${Performous_BINARY_DIR}/game")
 
-	if(WIN32 AND MSVC)
-#		target_compile_options(performous_test PUBLIC /WX)
-	else()
-		target_compile_options(performous_test PUBLIC -Werror)
+	if(PERFORMOUS_WERROR)
+		target_compile_options(performous_test PUBLIC ${PERFORMOUS_WERROR_FLAG})
+		if(fmt_VERSION VERSION_LESS 10)
+			target_compile_options(performous_test PUBLIC ${PERFORMOUS_FMT_FALSE_WARNINGS})
+		endif()
 	endif()
-	
+
 	find_package(SDL2 REQUIRED)
 	if (TARGET SDL2::SDL2)
 		target_link_libraries(performous_test PRIVATE SDL2::SDL2)
@@ -95,13 +157,17 @@ if(GTest_FOUND)
 
 	gtest_discover_tests(performous_test PROPERTIES TEST_DISCOVERY_TIMEOUT 30)
 
-	# Image formats
-	foreach(lib PangoCairo LibRSVG ZLIB JPEG PNG WebP)
+	# Image formats, and the libraries whose headers configuration.cc includes through audio.hh and game.hh
+	foreach(lib PangoCairo LibRSVG ZLIB JPEG PNG WebP AVFormat LibEpoxy PortAudio GLM)
 		find_package(${lib} ${${lib}_REQUIRED_VERSION} REQUIRED)
 		message(STATUS "${lib} includes: ${${lib}_INCLUDE_DIRS}")
 		target_include_directories(performous_test SYSTEM PRIVATE ${${lib}_INCLUDE_DIRS})
 		target_link_libraries(performous_test PRIVATE ${${lib}_LIBRARIES})
 	endforeach(lib)
+	target_link_libraries(performous_test PRIVATE aubio) # Found or built by game/CMakeLists.txt
+	if(WIN32)
+		target_compile_definitions(performous_test PRIVATE EPOXY_SHARED)
+	endif()
 
 
 else()

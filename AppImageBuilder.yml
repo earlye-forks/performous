@@ -31,7 +31,7 @@ AppDir:
       - libboost-program-options1.83.0
       - libc6
       - libcairo2
-      - libcpprest2.10
+      - libcpp-httplib0.14t64
       - libepoxy0
       - libfmt9
       - libfontconfig1
@@ -48,6 +48,7 @@ AppDir:
       - libpng16-16
       - libportaudio2
       - libportmidi0
+      - libqrcodegencpp1
       - librsvg2-2
       - libsdl2-2.0-0
       - libssl3
